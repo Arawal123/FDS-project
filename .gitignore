@@ -1,0 +1,8 @@
+node_modules/
+frontend/node_modules/
+frontend/dist/
+backend/.venv/
+backend/data/raw/bbmp.geojson
+backend/data/processed/bbmp_enriched.geojson
+backend/app.db
+npm-debug.log*

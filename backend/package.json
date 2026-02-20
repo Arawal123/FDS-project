@@ -1,0 +1,12 @@
+{
+  "name": "blr-geojson-3d-backend",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "setup": "node scripts/setup.mjs",
+    "pipeline": "node scripts/pipeline.mjs",
+    "api": "node scripts/api.mjs"
+  }
+}

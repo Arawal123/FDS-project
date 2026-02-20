@@ -1,0 +1,17 @@
+{
+  "name": "blr-geojson-3d",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "predev": "npm install --no-audit --no-fund",
+    "dev": "concurrently \"npm run backend\" \"npm run frontend\"",
+    "backend": "npm --prefix backend run dev",
+    "frontend": "npm --prefix frontend run dev",
+    "backend:setup": "npm --prefix backend run setup",
+    "backend:pipeline": "npm --prefix backend run pipeline",
+    "backend:api": "npm --prefix backend run api"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}

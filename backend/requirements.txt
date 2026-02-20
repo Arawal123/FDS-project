@@ -1,0 +1,9 @@
+fastapi>=0.111,<1
+uvicorn[standard]>=0.30,<1
+numpy>=1.26,<3
+scikit-learn>=1.5,<2
+pyproj>=3.6,<4
+requests>=2.32,<3
+libpysal>=4.13,<5
+esda>=2.8,<3
+statsmodels>=0.14,<1
