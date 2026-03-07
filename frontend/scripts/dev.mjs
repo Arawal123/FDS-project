@@ -31,6 +31,48 @@ function runNpm(args) {
   return result;
 }
 
+function ensurePortIsFree(port) {
+  if (!Number.isInteger(port) || port <= 0) {
+    return;
+  }
+
+  if (process.platform === 'win32') {
+    const result = spawnSync('cmd', ['/d', '/s', '/c', `netstat -ano -p tcp | findstr :${port}`], {
+      cwd: frontendDir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore']
+    });
+
+    const output = result.stdout || '';
+    const processIds = new Set();
+    for (const rawLine of output.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || !line.includes('LISTENING')) {
+        continue;
+      }
+
+      const tokens = line.split(/\s+/);
+      const pid = tokens[tokens.length - 1];
+      if (/^\d+$/.test(pid)) {
+        processIds.add(pid);
+      }
+    }
+
+    for (const pid of processIds) {
+      spawnSync('taskkill', ['/PID', pid, '/T', '/F'], {
+        cwd: frontendDir,
+        stdio: 'ignore'
+      });
+    }
+    return;
+  }
+
+  spawnSync('bash', ['-lc', `lsof -ti tcp:${port} | xargs -r kill -9`], {
+    cwd: frontendDir,
+    stdio: 'ignore'
+  });
+}
+
 function ensureNodeDependencies() {
   const sourceForHash = existsSync(lockPath) ? lockPath : packagePath;
   const currentHash = hashFromFile(sourceForHash);
@@ -50,6 +92,7 @@ function ensureNodeDependencies() {
 }
 
 ensureNodeDependencies();
+ensurePortIsFree(5173);
 
 const devServer = spawn(npmCommand, ['run', 'dev:raw'], {
   cwd: frontendDir,

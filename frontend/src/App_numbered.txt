@@ -1,0 +1,1270 @@
+    1: import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+    2: import DeckGL from '@deck.gl/react';
+    3: import { GeoJsonLayer } from '@deck.gl/layers';
+    4: import { AmbientLight, FlyToInterpolator, LightingEffect, PointLight } from '@deck.gl/core';
+    5: import MapLibreMap from 'react-map-gl/maplibre';
+    6: import 'maplibre-gl/dist/maplibre-gl.css';
+    7: import './App.css';
+    8: 
+    9: const MAP_STYLE = 'https://basemaps.cartocdn.com/gl/positron-gl-style/style.json';
+   10: 
+   11: const INITIAL_VIEW_STATE = {
+   12:   longitude: 77.5946,
+   13:   latitude: 12.9716,
+   14:   zoom: 10.8,
+   15:   pitch: 45,
+   16:   bearing: 0,
+   17:   minZoom: 9,
+   18:   maxZoom: 16
+   19: };
+   20: 
+   21: const HOVER_INTENT_DELAY_MS = 100;
+   22: const HOVER_TOOLTIP_HIDE_MS = 140;
+   23: const HOVER_GLOW_RAMP_MS = 180;
+   24: const CINEMATIC_PRIMARY_MS = 1080;
+   25: const CINEMATIC_SETTLE_MS = 680;
+   26: const ELEVATION_PULSE_MS = 700;
+   27: const LIGHT_DRIFT_INTERVAL_MS = 90;
+   28: const NARROW_SCREEN_BREAKPOINT = 760;
+   29: 
+   30: const ambientLight = new AmbientLight({
+   31:   color: [255, 255, 255],
+   32:   intensity: 0.85
+   33: });
+   34: 
+   35: const material = {
+   36:   ambient: 0.32,
+   37:   diffuse: 0.63,
+   38:   shininess: 48,
+   39:   specularColor: [90, 98, 108]
+   40: };
+   41: 
+   42: function clamp(value, min, max) {
+   43:   return Math.max(min, Math.min(max, value));
+   44: }
+   45: 
+   46: function interpolateChannel(start, end, t) {
+   47:   return Math.round(start + (end - start) * t);
+   48: }
+   49: 
+   50: function interpolateColor(colorA, colorB, t) {
+   51:   return [
+   52:     interpolateChannel(colorA[0], colorB[0], t),
+   53:     interpolateChannel(colorA[1], colorB[1], t),
+   54:     interpolateChannel(colorA[2], colorB[2], t)
+   55:   ];
+   56: }
+   57: 
+   58: function cubicEaseOut(value) {
+   59:   return 1 - (1 - value) ** 3;
+   60: }
+   61: 
+   62: function stripTransitionProps(state) {
+   63:   const { transitionInterpolator, transitionDuration, transitionEasing, ...rest } = state || {};
+   64:   return rest;
+   65: }
+   66: 
+   67: function usePrefersReducedMotion() {
+   68:   const [prefersReducedMotion, setPrefersReducedMotion] = useState(false);
+   69: 
+   70:   useEffect(() => {
+   71:     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+   72:       return undefined;
+   73:     }
+   74: 
+   75:     const mediaQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+   76:     const syncPreference = () => setPrefersReducedMotion(Boolean(mediaQuery.matches));
+   77: 
+   78:     syncPreference();
+   79: 
+   80:     if (typeof mediaQuery.addEventListener === 'function') {
+   81:       mediaQuery.addEventListener('change', syncPreference);
+   82:       return () => mediaQuery.removeEventListener('change', syncPreference);
+   83:     }
+   84: 
+   85:     mediaQuery.addListener(syncPreference);
+   86:     return () => mediaQuery.removeListener(syncPreference);
+   87:   }, []);
+   88: 
+   89:   return prefersReducedMotion;
+   90: }
+   91: 
+   92: function useIsNarrowScreen(breakpointPx) {
+   93:   const [isNarrowScreen, setIsNarrowScreen] = useState(() => {
+   94:     if (typeof window === 'undefined') {
+   95:       return false;
+   96:     }
+   97:     return window.innerWidth <= breakpointPx;
+   98:   });
+   99: 
+  100:   useEffect(() => {
+  101:     if (typeof window === 'undefined') {
+  102:       return undefined;
+  103:     }
+  104: 
+  105:     const handleResize = () => {
+  106:       setIsNarrowScreen(window.innerWidth <= breakpointPx);
+  107:     };
+  108: 
+  109:     handleResize();
+  110:     window.addEventListener('resize', handleResize);
+  111:     return () => window.removeEventListener('resize', handleResize);
+  112:   }, [breakpointPx]);
+  113: 
+  114:   return isNarrowScreen;
+  115: }
+  116: 
+  117: function getTooltipPosition(x, y) {
+  118:   const offset = 14;
+  119: 
+  120:   if (typeof window === 'undefined') {
+  121:     return { left: x + offset, top: y + offset };
+  122:   }
+  123: 
+  124:   const estimatedWidth = 250;
+  125:   const estimatedHeight = 170;
+  126:   const viewportPadding = 14;
+  127: 
+  128:   return {
+  129:     left: clamp(x + offset, viewportPadding, window.innerWidth - estimatedWidth - viewportPadding),
+  130:     top: clamp(y + offset, viewportPadding, window.innerHeight - estimatedHeight - viewportPadding)
+  131:   };
+  132: }
+  133: 
+  134: function growthToColor(growth) {
+  135:   const normalizedGrowth = Number.isFinite(growth) ? growth : 0;
+  136:   const clampedGrowth = clamp(normalizedGrowth, -0.6, 0.6);
+  137: 
+  138:   if (clampedGrowth <= 0) {
+  139:     const t = (clampedGrowth + 0.6) / 0.6;
+  140:     return interpolateColor([39, 101, 191], [244, 244, 236], t);
+  141:   }
+  142: 
+  143:   const t = clampedGrowth / 0.6;
+  144:   return interpolateColor([244, 244, 236], [194, 39, 49], t);
+  145: }
+  146: 
+  147: function formatNumber(value, digits = 2) {
+  148:   return Number(value ?? 0).toLocaleString('en-IN', {
+  149:     minimumFractionDigits: digits,
+  150:     maximumFractionDigits: digits
+  151:   });
+  152: }
+  153: 
+  154: function formatGrowth(value) {
+  155:   return `${(Number(value ?? 0) * 100).toFixed(2)}%`;
+  156: }
+  157: 
+  158: function getWardId(feature) {
+  159:   return String(feature?.properties?.wardId ?? feature?.properties?.ward_id ?? '');
+  160: }
+  161: 
+  162: function significanceLabel(significanceClass) {
+  163:   if (significanceClass === 'hotspot_95') {
+  164:     return 'Hotspot (95%)';
+  165:   }
+  166: 
+  167:   if (significanceClass === 'coldspot_95') {
+  168:     return 'Coldspot (95%)';
+  169:   }
+  170: 
+  171:   return 'Not Significant';
+  172: }
+  173: 
+  174: function regressionInterpretation(regression) {
+  175:   if (!regression) {
+  176:     return 'Regression metrics are loading.';
+  177:   }
+  178: 
+  179:   const slope = Number(regression.slope) || 0;
+  180:   const r2 = Number(regression.r2) || 0;
+  181:   const correlation = Number(regression.correlation) || 0;
+  182: 
+  183:   const slopeDirection = slope < 0
+  184:     ? 'Value per sqm decreases as distance from CBD increases.'
+  185:     : 'Value per sqm increases as distance from CBD increases.';
+  186: 
+  187:   let strength = 'weak';
+  188:   if (Math.abs(correlation) >= 0.6) {
+  189:     strength = 'strong';
+  190:   } else if (Math.abs(correlation) >= 0.35) {
+  191:     strength = 'moderate';
+  192:   }
+  193: 
+  194:   return `${slopeDirection} Relationship strength is ${strength} (R² ${r2.toFixed(3)}).`;
+  195: }
+  196: 
+  197: function modeFillColor(properties, displayMode) {
+  198:   if (displayMode === 'significance') {
+  199:     if (properties.significance_class === 'hotspot_95') {
+  200:       return [238, 44, 44, 238];
+  201:     }
+  202:     if (properties.significance_class === 'coldspot_95') {
+  203:       return [36, 98, 236, 238];
+  204:     }
+  205:     return [156, 163, 172, 55];
+  206:   }
+  207: 
+  208:   const rgb = growthToColor(Number(properties.growth));
+  209:   return [rgb[0], rgb[1], rgb[2], 220];
+  210: }
+  211: 
+  212: function modeLineColor(properties, displayMode) {
+  213:   if (displayMode === 'significance') {
+  214:     if (properties.significance_class === 'hotspot_95' || properties.significance_class === 'coldspot_95') {
+  215:       return [0, 0, 0, 240];
+  216:     }
+  217:     return [92, 104, 118, 80];
+  218:   }
+  219: 
+  220:   return [32, 44, 56, 170];
+  221: }
+  222: 
+  223: function modeLineWidth(properties, displayMode) {
+  224:   if (displayMode === 'significance') {
+  225:     return properties.significance_class === 'hotspot_95' || properties.significance_class === 'coldspot_95' ? 2 : 1;
+  226:   }
+  227:   return 1;
+  228: }
+  229: 
+  230: function CollapsibleSection({ title, defaultOpen = true, children }) {
+  231:   const [open, setOpen] = useState(defaultOpen);
+  232: 
+  233:   return (
+  234:     <section className="section-block">
+  235:       <button
+  236:         type="button"
+  237:         className="section-header"
+  238:         onClick={() => setOpen((previous) => !previous)}
+  239:       >
+  240:         <span>{title}</span>
+  241:         <span className="section-toggle">{open ? '-' : '+'}</span>
+  242:       </button>
+  243:       {open ? <div className="section-body">{children}</div> : null}
+  244:     </section>
+  245:   );
+  246: }
+  247: 
+  248: function WardRankList({ title, wards, onWardSelect, metricFormatter }) {
+  249:   return (
+  250:     <div className="rank-list">
+  251:       <h4>{title}</h4>
+  252:       <ul>
+  253:         {wards.slice(0, 10).map((ward, index) => (
+  254:           <li key={`${title}-${ward.ward_id}`}>
+  255:             <button type="button" onClick={() => onWardSelect(ward)}>
+  256:               <span>{index + 1}. {ward.ward_name}</span>
+  257:               <span className="rank-value">{metricFormatter(ward)}</span>
+  258:             </button>
+  259:           </li>
+  260:         ))}
+  261:       </ul>
+  262:     </div>
+  263:   );
+  264: }
+  265: 
+  266: function ScatterPlot({ points, regression }) {
+  267:   const width = 285;
+  268:   const height = 178;
+  269:   const margin = 28;
+  270: 
+  271:   if (!points.length) {
+  272:     return <div className="placeholder">Scatter data unavailable.</div>;
+  273:   }
+  274: 
+  275:   const xValues = points.map((point) => point.x);
+  276:   const yValues = points.map((point) => point.y);
+  277: 
+  278:   const xMin = Math.min(...xValues);
+  279:   const xMax = Math.max(...xValues);
+  280:   const yMin = Math.min(...yValues);
+  281:   const yMax = Math.max(...yValues);
+  282: 
+  283:   const safeXMax = xMax === xMin ? xMin + 1 : xMax;
+  284:   const safeYMax = yMax === yMin ? yMin + 1 : yMax;
+  285: 
+  286:   const scaleX = (value) => margin + ((value - xMin) / (safeXMax - xMin)) * (width - margin * 2);
+  287:   const scaleY = (value) => height - margin - ((value - yMin) / (safeYMax - yMin)) * (height - margin * 2);
+  288: 
+  289:   const slope = Number(regression?.slope) || 0;
+  290:   const intercept = Number(regression?.intercept) || 0;
+  291:   const lineY1 = slope * xMin + intercept;
+  292:   const lineY2 = slope * safeXMax + intercept;
+  293: 
+  294:   return (
+  295:     <svg className="scatter-plot" viewBox={`0 0 ${width} ${height}`} aria-label="Distance decay scatter plot">
+  296:       <line x1={margin} y1={height - margin} x2={width - margin} y2={height - margin} className="axis-line" />
+  297:       <line x1={margin} y1={margin} x2={margin} y2={height - margin} className="axis-line" />
+  298: 
+  299:       {points.map((point, index) => (
+  300:         <circle
+  301:           key={`point-${index}`}
+  302:           cx={scaleX(point.x)}
+  303:           cy={scaleY(point.y)}
+  304:           r="2"
+  305:           className="scatter-point"
+  306:         />
+  307:       ))}
+  308: 
+  309:       <line
+  310:         x1={scaleX(xMin)}
+  311:         y1={scaleY(lineY1)}
+  312:         x2={scaleX(safeXMax)}
+  313:         y2={scaleY(lineY2)}
+  314:         className="regression-line"
+  315:       />
+  316: 
+  317:       <text x={width / 2} y={height - 6} textAnchor="middle" className="axis-label">distance_km</text>
+  318:       <text x={-height / 2} y={12} transform="rotate(-90)" textAnchor="middle" className="axis-label">valuePerSqm</text>
+  319:     </svg>
+  320:   );
+  321: }
+  322: 
+  323: export default function App() {
+  324:   const shellRef = useRef(null);
+  325:   const hoverIntentTimeoutRef = useRef(null);
+  326:   const hoverTooltipHideTimeoutRef = useRef(null);
+  327:   const hoverPendingRef = useRef(null);
+  328:   const hoverCandidateWardIdRef = useRef('');
+  329:   const hoverGlowFrameRef = useRef(null);
+  330:   const cinematicTimersRef = useRef([]);
+  331:   const cinematicSequenceRef = useRef(0);
+  332:   const cinematicActiveRef = useRef(false);
+  333:   const elevationPulseFrameRef = useRef(null);
+  334:   const parallaxFrameRef = useRef(null);
+  335:   const parallaxPointerRef = useRef({ x: 0, y: 0 });
+  336: 
+  337:   const [geojson, setGeojson] = useState(null);
+  338:   const [insights, setInsights] = useState(null);
+  339:   const [error, setError] = useState('');
+  340:   const [viewState, setViewState] = useState(INITIAL_VIEW_STATE);
+  341:   const [displayMode, setDisplayMode] = useState('raw');
+  342:   const [activeCluster, setActiveCluster] = useState('all');
+  343:   const [selectedWardId, setSelectedWardId] = useState('');
+  344:   const [pinnedWard, setPinnedWard] = useState(null);
+  345:   const [hoveredWardId, setHoveredWardId] = useState('');
+  346:   const [hoverGlow, setHoverGlow] = useState({ wardId: '', intensity: 0 });
+  347:   const [hoverTooltip, setHoverTooltip] = useState({
+  348:     feature: null,
+  349:     x: 0,
+  350:     y: 0,
+  351:     visible: false
+  352:   });
+  353:   const [elevationPulse, setElevationPulse] = useState({ wardId: '', intensity: 0 });
+  354:   const [lightDriftPhase, setLightDriftPhase] = useState(0);
+  355: 
+  356:   const prefersReducedMotion = usePrefersReducedMotion();
+  357:   const isNarrowScreen = useIsNarrowScreen(NARROW_SCREEN_BREAKPOINT);
+  358:   const motionEnabled = !prefersReducedMotion;
+  359:   const ambientEffectsEnabled = motionEnabled && !isNarrowScreen;
+  360: 
+  361:   useEffect(() => {
+  362:     let cancelled = false;
+  363:     let retryHandle = null;
+  364: 
+  365:     async function loadData(attempt = 0) {
+  366:       try {
+  367:         const [geojsonResponse, insightsResponse] = await Promise.all([
+  368:           fetch('/api/geojson', { cache: 'no-store' }),
+  369:           fetch('/api/insights', { cache: 'no-store' })
+  370:         ]);
+  371: 
+  372:         if (!geojsonResponse.ok) {
+  373:           throw new Error(`GeoJSON request failed: ${geojsonResponse.status}`);
+  374:         }
+  375: 
+  376:         if (!insightsResponse.ok) {
+  377:           throw new Error(`Insights request failed: ${insightsResponse.status}`);
+  378:         }
+  379: 
+  380:         const [geojsonPayload, insightsPayload] = await Promise.all([
+  381:           geojsonResponse.json(),
+  382:           insightsResponse.json()
+  383:         ]);
+  384: 
+  385:         if (!cancelled) {
+  386:           setGeojson(geojsonPayload);
+  387:           setInsights(insightsPayload);
+  388:           setError('');
+  389:         }
+  390:       } catch (caughtError) {
+  391:         if (!cancelled) {
+  392:           const message = caughtError instanceof Error ? caughtError.message : 'Failed to load data.';
+  393:           const delayMs = Math.min(1000 * 2 ** attempt, 8000);
+  394:           setError(`${message}. Retrying in ${Math.round(delayMs / 1000)}s...`);
+  395:           retryHandle = setTimeout(() => loadData(attempt + 1), delayMs);
+  396:         }
+  397:       }
+  398:     }
+  399: 
+  400:     loadData();
+  401: 
+  402:     return () => {
+  403:       cancelled = true;
+  404:       if (retryHandle) {
+  405:         clearTimeout(retryHandle);
+  406:       }
+  407:     };
+  408:   }, []);
+  409: 
+  410:   useEffect(() => {
+  411:     if (!ambientEffectsEnabled) {
+  412:       setLightDriftPhase(0);
+  413:       return undefined;
+  414:     }
+  415: 
+  416:     const intervalHandle = setInterval(() => {
+  417:       setLightDriftPhase((previous) => previous + 0.08);
+  418:     }, LIGHT_DRIFT_INTERVAL_MS);
+  419: 
+  420:     return () => clearInterval(intervalHandle);
+  421:   }, [ambientEffectsEnabled]);
+  422: 
+  423:   const clearHoverIntentTimer = useCallback(() => {
+  424:     if (hoverIntentTimeoutRef.current) {
+  425:       clearTimeout(hoverIntentTimeoutRef.current);
+  426:       hoverIntentTimeoutRef.current = null;
+  427:     }
+  428:   }, []);
+  429: 
+  430:   const clearHoverTooltipHideTimer = useCallback(() => {
+  431:     if (hoverTooltipHideTimeoutRef.current) {
+  432:       clearTimeout(hoverTooltipHideTimeoutRef.current);
+  433:       hoverTooltipHideTimeoutRef.current = null;
+  434:     }
+  435:   }, []);
+  436: 
+  437:   const clearCinematicTimers = useCallback(() => {
+  438:     for (const timerHandle of cinematicTimersRef.current) {
+  439:       clearTimeout(timerHandle);
+  440:     }
+  441:     cinematicTimersRef.current = [];
+  442:   }, []);
+  443: 
+  444:   useEffect(() => () => {
+  445:     clearHoverIntentTimer();
+  446:     clearHoverTooltipHideTimer();
+  447:     clearCinematicTimers();
+  448:     if (hoverGlowFrameRef.current) {
+  449:       cancelAnimationFrame(hoverGlowFrameRef.current);
+  450:     }
+  451:     if (elevationPulseFrameRef.current) {
+  452:       cancelAnimationFrame(elevationPulseFrameRef.current);
+  453:     }
+  454:     if (parallaxFrameRef.current) {
+  455:       cancelAnimationFrame(parallaxFrameRef.current);
+  456:     }
+  457:   }, [clearCinematicTimers, clearHoverIntentTimer, clearHoverTooltipHideTimer]);
+  458: 
+  459:   const lightingEffect = useMemo(() => {
+  460:     const phase = ambientEffectsEnabled ? lightDriftPhase : 0;
+  461:     const driftX = Math.sin(phase) * 0.03;
+  462:     const driftY = Math.cos(phase * 0.83) * 0.023;
+  463: 
+  464:     const keyLight = new PointLight({
+  465:       color: [255, 255, 255],
+  466:       intensity: 1.2,
+  467:       position: [77.65 + driftX, 12.99 + driftY, 8000]
+  468:     });
+  469: 
+  470:     const rimLight = new PointLight({
+  471:       color: [214, 228, 255],
+  472:       intensity: 0.9,
+  473:       position: [77.5 - driftX * 0.74, 12.9 - driftY * 0.62, 5000]
+  474:     });
+  475: 
+  476:     return new LightingEffect({ ambientLight, keyLight, rimLight });
+  477:   }, [ambientEffectsEnabled, lightDriftPhase]);
+  478: 
+  479:   const animateHoverGlow = useCallback((wardId) => {
+  480:     if (hoverGlowFrameRef.current) {
+  481:       cancelAnimationFrame(hoverGlowFrameRef.current);
+  482:       hoverGlowFrameRef.current = null;
+  483:     }
+  484: 
+  485:     if (!wardId) {
+  486:       setHoverGlow({ wardId: '', intensity: 0 });
+  487:       return;
+  488:     }
+  489: 
+  490:     if (!motionEnabled) {
+  491:       setHoverGlow({ wardId, intensity: 1 });
+  492:       return;
+  493:     }
+  494: 
+  495:     setHoverGlow({ wardId, intensity: 0 });
+  496:     const startedAt = performance.now();
+  497: 
+  498:     const frame = (timestamp) => {
+  499:       const elapsed = timestamp - startedAt;
+  500:       const progress = clamp(elapsed / HOVER_GLOW_RAMP_MS, 0, 1);
+  501:       const intensity = cubicEaseOut(progress);
+  502: 
+  503:       setHoverGlow({ wardId, intensity });
+  504: 
+  505:       if (progress < 1) {
+  506:         hoverGlowFrameRef.current = requestAnimationFrame(frame);
+  507:       } else {
+  508:         hoverGlowFrameRef.current = null;
+  509:       }
+  510:     };
+  511: 
+  512:     hoverGlowFrameRef.current = requestAnimationFrame(frame);
+  513:   }, [motionEnabled]);
+  514: 
+  515:   const hideHoverTooltip = useCallback(() => {
+  516:     clearHoverTooltipHideTimer();
+  517:     setHoverTooltip((previous) => (
+  518:       previous.feature ? { ...previous, visible: false } : previous
+  519:     ));
+  520: 
+  521:     hoverTooltipHideTimeoutRef.current = setTimeout(() => {
+  522:       setHoverTooltip((previous) => ({
+  523:         ...previous,
+  524:         feature: null,
+  525:         visible: false
+  526:       }));
+  527:       hoverTooltipHideTimeoutRef.current = null;
+  528:     }, HOVER_TOOLTIP_HIDE_MS);
+  529:   }, [clearHoverTooltipHideTimer]);
+  530: 
+  531:   const showHoverTooltip = useCallback((feature, x, y) => {
+  532:     clearHoverTooltipHideTimer();
+  533:     setHoverTooltip({
+  534:       feature,
+  535:       x,
+  536:       y,
+  537:       visible: true
+  538:     });
+  539:   }, [clearHoverTooltipHideTimer]);
+  540: 
+  541:   const cancelCinematicSequence = useCallback(() => {
+  542:     cinematicSequenceRef.current += 1;
+  543:     cinematicActiveRef.current = false;
+  544:     clearCinematicTimers();
+  545:   }, [clearCinematicTimers]);
+  546: 
+  547:   const startCinematicFocus = useCallback((lon, lat) => {
+  548:     if (!Number.isFinite(lon) || !Number.isFinite(lat)) {
+  549:       return;
+  550:     }
+  551: 
+  552:     if (!motionEnabled) {
+  553:       cancelCinematicSequence();
+  554:       setViewState((previous) => ({
+  555:         ...stripTransitionProps(previous),
+  556:         longitude: lon,
+  557:         latitude: lat,
+  558:         zoom: Math.max(previous.zoom, 12.5),
+  559:         pitch: 45,
+  560:         bearing: 0
+  561:       }));
+  562:       return;
+  563:     }
+  564: 
+  565:     cancelCinematicSequence();
+  566:     const sequenceId = cinematicSequenceRef.current;
+  567:     cinematicActiveRef.current = true;
+  568: 
+  569:     setViewState((previous) => {
+  570:       const bearingDirection = lon >= previous.longitude ? 1 : -1;
+  571: 
+  572:       return {
+  573:         ...stripTransitionProps(previous),
+  574:         longitude: lon,
+  575:         latitude: lat,
+  576:         zoom: Math.max(previous.zoom, 12.5),
+  577:         pitch: 45,
+  578:         bearing: bearingDirection * 8,
+  579:         transitionInterpolator: new FlyToInterpolator({ speed: 1.5, curve: 1.3 }),
+  580:         transitionDuration: CINEMATIC_PRIMARY_MS,
+  581:         transitionEasing: cubicEaseOut
+  582:       };
+  583:     });
+  584: 
+  585:     const settleTimeout = setTimeout(() => {
+  586:       if (cinematicSequenceRef.current !== sequenceId) {
+  587:         return;
+  588:       }
+  589: 
+  590:       setViewState((previous) => ({
+  591:         ...stripTransitionProps(previous),
+  592:         longitude: lon,
+  593:         latitude: lat,
+  594:         zoom: Math.max(previous.zoom, 12.5),
+  595:         pitch: 45,
+  596:         bearing: 0,
+  597:         transitionInterpolator: new FlyToInterpolator({ speed: 1.2, curve: 1.1 }),
+  598:         transitionDuration: CINEMATIC_SETTLE_MS,
+  599:         transitionEasing: cubicEaseOut
+  600:       }));
+  601:     }, Math.round(CINEMATIC_PRIMARY_MS * 0.62));
+  602: 
+  603:     const doneTimeout = setTimeout(() => {
+  604:       if (cinematicSequenceRef.current !== sequenceId) {
+  605:         return;
+  606:       }
+  607: 
+  608:       cinematicActiveRef.current = false;
+  609:     }, Math.round(CINEMATIC_PRIMARY_MS * 0.62) + CINEMATIC_SETTLE_MS + 24);
+  610: 
+  611:     cinematicTimersRef.current.push(settleTimeout, doneTimeout);
+  612:   }, [cancelCinematicSequence, motionEnabled]);
+  613: 
+  614:   const triggerElevationPulse = useCallback((wardId) => {
+  615:     if (!wardId || !motionEnabled) {
+  616:       setElevationPulse({ wardId: '', intensity: 0 });
+  617:       return;
+  618:     }
+  619: 
+  620:     if (elevationPulseFrameRef.current) {
+  621:       cancelAnimationFrame(elevationPulseFrameRef.current);
+  622:       elevationPulseFrameRef.current = null;
+  623:     }
+  624: 
+  625:     const startedAt = performance.now();
+  626: 
+  627:     const frame = (timestamp) => {
+  628:       const elapsed = timestamp - startedAt;
+  629:       const progress = clamp(elapsed / ELEVATION_PULSE_MS, 0, 1);
+  630:       const pulse = Math.sin(Math.PI * progress) * 0.2;
+  631: 
+  632:       setElevationPulse({ wardId, intensity: pulse });
+  633: 
+  634:       if (progress < 1) {
+  635:         elevationPulseFrameRef.current = requestAnimationFrame(frame);
+  636:       } else {
+  637:         elevationPulseFrameRef.current = null;
+  638:         setElevationPulse({ wardId: '', intensity: 0 });
+  639:       }
+  640:     };
+  641: 
+  642:     elevationPulseFrameRef.current = requestAnimationFrame(frame);
+  643:   }, [motionEnabled]);
+  644: 
+  645:   const resetParallax = useCallback(() => {
+  646:     if (!shellRef.current) {
+  647:       return;
+  648:     }
+  649: 
+  650:     shellRef.current.style.setProperty('--parallax-x', '0px');
+  651:     shellRef.current.style.setProperty('--parallax-y', '0px');
+  652:   }, []);
+  653: 
+  654:   useEffect(() => {
+  655:     if (!ambientEffectsEnabled) {
+  656:       resetParallax();
+  657:     }
+  658:   }, [ambientEffectsEnabled, resetParallax]);
+  659: 
+  660:   const handleShellPointerMove = useCallback((event) => {
+  661:     if (!ambientEffectsEnabled || !shellRef.current) {
+  662:       return;
+  663:     }
+  664: 
+  665:     parallaxPointerRef.current = {
+  666:       x: event.clientX,
+  667:       y: event.clientY
+  668:     };
+  669: 
+  670:     if (parallaxFrameRef.current) {
+  671:       return;
+  672:     }
+  673: 
+  674:     parallaxFrameRef.current = requestAnimationFrame(() => {
+  675:       parallaxFrameRef.current = null;
+  676: 
+  677:       if (!shellRef.current) {
+  678:         return;
+  679:       }
+  680: 
+  681:       const normalizedX = (parallaxPointerRef.current.x / window.innerWidth) - 0.5;
+  682:       const normalizedY = (parallaxPointerRef.current.y / window.innerHeight) - 0.5;
+  683: 
+  684:       shellRef.current.style.setProperty('--parallax-x', `${(normalizedX * 9).toFixed(2)}px`);
+  685:       shellRef.current.style.setProperty('--parallax-y', `${(normalizedY * 7).toFixed(2)}px`);
+  686:     });
+  687:   }, [ambientEffectsEnabled]);
+  688: 
+  689:   const handleShellPointerLeave = useCallback(() => {
+  690:     if (parallaxFrameRef.current) {
+  691:       cancelAnimationFrame(parallaxFrameRef.current);
+  692:       parallaxFrameRef.current = null;
+  693:     }
+  694:     resetParallax();
+  695:   }, [resetParallax]);
+  696: 
+  697:   const handleLayerHover = useCallback((info) => {
+  698:     const feature = info.object || null;
+  699: 
+  700:     if (!feature) {
+  701:       clearHoverIntentTimer();
+  702:       hoverCandidateWardIdRef.current = '';
+  703:       hoverPendingRef.current = null;
+  704:       if (hoveredWardId) {
+  705:         setHoveredWardId('');
+  706:       }
+  707:       setHoverGlow({ wardId: '', intensity: 0 });
+  708:       hideHoverTooltip();
+  709:       return;
+  710:     }
+  711: 
+  712:     const wardId = getWardId(feature);
+  713:     if (!wardId) {
+  714:       return;
+  715:     }
+  716: 
+  717:     const x = Number.isFinite(info.x) ? info.x : 0;
+  718:     const y = Number.isFinite(info.y) ? info.y : 0;
+  719: 
+  720:     if (hoveredWardId === wardId) {
+  721:       showHoverTooltip(feature, x, y);
+  722:       return;
+  723:     }
+  724: 
+  725:     if (hoveredWardId && hoveredWardId !== wardId) {
+  726:       setHoveredWardId('');
+  727:       setHoverGlow({ wardId: '', intensity: 0 });
+  728:       hideHoverTooltip();
+  729:     }
+  730: 
+  731:     hoverPendingRef.current = { feature, wardId, x, y };
+  732: 
+  733:     if (hoverCandidateWardIdRef.current === wardId && hoverIntentTimeoutRef.current) {
+  734:       return;
+  735:     }
+  736: 
+  737:     clearHoverIntentTimer();
+  738:     hoverCandidateWardIdRef.current = wardId;
+  739: 
+  740:     hoverIntentTimeoutRef.current = setTimeout(() => {
+  741:       const pendingHover = hoverPendingRef.current;
+  742:       if (!pendingHover || pendingHover.wardId !== wardId) {
+  743:         return;
+  744:       }
+  745: 
+  746:       setHoveredWardId(wardId);
+  747:       animateHoverGlow(wardId);
+  748:       showHoverTooltip(pendingHover.feature, pendingHover.x, pendingHover.y);
+  749:       hoverIntentTimeoutRef.current = null;
+  750:     }, motionEnabled ? HOVER_INTENT_DELAY_MS : 0);
+  751:   }, [
+  752:     animateHoverGlow,
+  753:     clearHoverIntentTimer,
+  754:     hideHoverTooltip,
+  755:     hoveredWardId,
+  756:     motionEnabled,
+  757:     showHoverTooltip
+  758:   ]);
+  759: 
+  760:   const features = geojson?.features ?? [];
+  761: 
+  762:   const featuresByWardId = useMemo(() => {
+  763:     const byId = new Map();
+  764:     for (const feature of features) {
+  765:       byId.set(getWardId(feature), feature);
+  766:     }
+  767:     return byId;
+  768:   }, [features]);
+  769: 
+  770:   const visibleFeatures = useMemo(() => {
+  771:     if (activeCluster === 'all') {
+  772:       return features;
+  773:     }
+  774: 
+  775:     return features.filter(
+  776:       (feature) => String(feature.properties?.cluster_id ?? '') === String(activeCluster)
+  777:     );
+  778:   }, [features, activeCluster]);
+  779: 
+  780:   const visibleFeatureCollection = useMemo(
+  781:     () => ({ type: 'FeatureCollection', features: visibleFeatures }),
+  782:     [visibleFeatures]
+  783:   );
+  784: 
+  785:   const selectedFeature = useMemo(() => {
+  786:     if (!selectedWardId) {
+  787:       return null;
+  788:     }
+  789: 
+  790:     return featuresByWardId.get(String(selectedWardId)) ?? null;
+  791:   }, [featuresByWardId, selectedWardId]);
+  792: 
+  793:   const selectedFeatureCollection = useMemo(() => {
+  794:     if (!selectedFeature) {
+  795:       return null;
+  796:     }
+  797: 
+  798:     return {
+  799:       type: 'FeatureCollection',
+  800:       features: [selectedFeature]
+  801:     };
+  802:   }, [selectedFeature]);
+  803: 
+  804:   const pinFromFeature = useCallback((feature, shouldFly = true) => {
+  805:     if (!feature) {
+  806:       return;
+  807:     }
+  808: 
+  809:     const properties = feature.properties || {};
+  810:     const wardId = String(properties.wardId ?? properties.ward_id ?? '');
+  811: 
+  812:     if (!wardId) {
+  813:       return;
+  814:     }
+  815: 
+  816:     setSelectedWardId(wardId);
+  817:     setPinnedWard({
+  818:       ward_id: wardId,
+  819:       ward_name: properties.wardName || properties.KGISWardName || 'Unknown ward',
+  820:       value_per_sqm: Number(properties.valuePerSqm) || 0,
+  821:       growth: Number(properties.growth) || 0,
+  822:       zscore: Number(properties.zscore) || 0,
+  823:       cluster_id: properties.cluster_id,
+  824:       cluster_name: properties.cluster_name,
+  825:       significance_class: properties.significance_class,
+  826:       distance_km: Number(properties.distance_km ?? properties.distanceToCenterKm) || 0
+  827:     });
+  828: 
+  829:     triggerElevationPulse(wardId);
+  830: 
+  831:     if (!shouldFly) {
+  832:       return;
+  833:     }
+  834: 
+  835:     const lon = Number(properties.centroid_lon);
+  836:     const lat = Number(properties.centroid_lat);
+  837: 
+  838:     if (Number.isFinite(lon) && Number.isFinite(lat)) {
+  839:       startCinematicFocus(lon, lat);
+  840:     }
+  841:   }, [startCinematicFocus, triggerElevationPulse]);
+  842: 
+  843:   const onWardSelect = useCallback((ward) => {
+  844:     setActiveCluster('all');
+  845:     const feature = featuresByWardId.get(String(ward.ward_id ?? ''));
+  846: 
+  847:     if (feature) {
+  848:       pinFromFeature(feature, true);
+  849:       return;
+  850:     }
+  851: 
+  852:     const lon = Number(ward.centroid_lon);
+  853:     const lat = Number(ward.centroid_lat);
+  854:     const wardId = String(ward.ward_id ?? '');
+  855: 
+  856:     setSelectedWardId(wardId);
+  857:     setPinnedWard({
+  858:       ward_id: wardId,
+  859:       ward_name: ward.ward_name,
+  860:       value_per_sqm: Number(ward.value_per_sqm) || 0,
+  861:       growth: Number(ward.growth) || 0,
+  862:       zscore: Number(ward.zscore) || 0,
+  863:       cluster_id: ward.cluster_id,
+  864:       cluster_name: ward.cluster_name,
+  865:       significance_class: ward.significance_class,
+  866:       distance_km: Number(ward.distance_km) || 0
+  867:     });
+  868:     triggerElevationPulse(wardId);
+  869: 
+  870:     if (Number.isFinite(lon) && Number.isFinite(lat)) {
+  871:       startCinematicFocus(lon, lat);
+  872:     }
+  873:   }, [featuresByWardId, pinFromFeature, startCinematicFocus, triggerElevationPulse]);
+  874: 
+  875:   const layers = useMemo(() => {
+  876:     if (!geojson) {
+  877:       return [];
+  878:     }
+  879: 
+  880:     const baseLayer = new GeoJsonLayer({
+  881:       id: 'bbmp-wards-layer',
+  882:       data: visibleFeatureCollection,
+  883:       filled: true,
+  884:       extruded: true,
+  885:       wireframe: true,
+  886:       stroked: true,
+  887:       opacity: 0.8,
+  888:       lineWidthUnits: 'pixels',
+  889:       lineWidthMinPixels: 1,
+  890:       getLineWidth: (feature) => {
+  891:         const baseWidth = modeLineWidth(feature.properties || {}, displayMode);
+  892:         const wardId = getWardId(feature);
+  893: 
+  894:         if (wardId && wardId === hoverGlow.wardId) {
+  895:           return baseWidth + hoverGlow.intensity * 1.8;
+  896:         }
+  897: 
+  898:         return baseWidth;
+  899:       },
+  900:       getLineColor: (feature) => {
+  901:         const baseColor = modeLineColor(feature.properties || {}, displayMode);
+  902:         const wardId = getWardId(feature);
+  903: 
+  904:         if (wardId && wardId === hoverGlow.wardId) {
+  905:           return [
+  906:             interpolateChannel(baseColor[0], 255, 0.26 * hoverGlow.intensity),
+  907:             interpolateChannel(baseColor[1], 240, 0.26 * hoverGlow.intensity),
+  908:             interpolateChannel(baseColor[2], 194, 0.2 * hoverGlow.intensity),
+  909:             Math.min(255, baseColor[3] + Math.round(46 * hoverGlow.intensity))
+  910:           ];
+  911:         }
+  912: 
+  913:         return baseColor;
+  914:       },
+  915:       getFillColor: (feature) => modeFillColor(feature.properties || {}, displayMode),
+  916:       getElevation: (feature) => {
+  917:         const valuePerSqm = Number(feature.properties?.valuePerSqm) || 0;
+  918:         const wardId = getWardId(feature);
+  919: 
+  920:         let elevation = Math.sqrt(Math.max(valuePerSqm, 0)) * 10;
+  921: 
+  922:         if (wardId && wardId === hoverGlow.wardId) {
+  923:           elevation *= 1 + hoverGlow.intensity * 0.06;
+  924:         }
+  925: 
+  926:         if (wardId && wardId === elevationPulse.wardId) {
+  927:           elevation *= 1 + elevationPulse.intensity;
+  928:         }
+  929: 
+  930:         return elevation;
+  931:       },
+  932:       material,
+  933:       pickable: true,
+  934:       autoHighlight: false,
+  935:       onHover: handleLayerHover,
+  936:       onClick: (info) => {
+  937:         if (info.object) {
+  938:           pinFromFeature(info.object, true);
+  939:         }
+  940:       }
+  941:     });
+  942: 
+  943:     if (!selectedFeatureCollection) {
+  944:       return [baseLayer];
+  945:     }
+  946: 
+  947:     const selectedOutlineLayer = new GeoJsonLayer({
+  948:       id: 'selected-ward-outline',
+  949:       data: selectedFeatureCollection,
+  950:       filled: false,
+  951:       stroked: true,
+  952:       extruded: false,
+  953:       lineWidthUnits: 'pixels',
+  954:       lineWidthMinPixels: 4,
+  955:       getLineWidth: 4,
+  956:       getLineColor: [249, 198, 73, 255],
+  957:       pickable: false
+  958:     });
+  959: 
+  960:     return [baseLayer, selectedOutlineLayer];
+  961:   }, [
+  962:     displayMode,
+  963:     elevationPulse,
+  964:     geojson,
+  965:     handleLayerHover,
+  966:     hoverGlow,
+  967:     pinFromFeature,
+  968:     selectedFeatureCollection,
+  969:     visibleFeatureCollection
+  970:   ]);
+  971: 
+  972:   const onViewStateChange = useCallback(({ viewState: nextViewState, interactionState }) => {
+  973:     const userInteracting = Boolean(
+  974:       interactionState?.isDragging
+  975:       || interactionState?.isPanning
+  976:       || interactionState?.isRotating
+  977:       || interactionState?.isZooming
+  978:     );
+  979: 
+  980:     if (userInteracting && cinematicActiveRef.current) {
+  981:       cancelCinematicSequence();
+  982:       setViewState(stripTransitionProps(nextViewState));
+  983:       return;
+  984:     }
+  985: 
+  986:     setViewState(nextViewState);
+  987:   }, [cancelCinematicSequence]);
+  988: 
+  989:   const legendGradient = useMemo(
+  990:     () =>
+  991:       `linear-gradient(90deg,
+  992:       rgb(${growthToColor(-0.6).join(',')}),
+  993:       rgb(${growthToColor(-0.3).join(',')}),
+  994:       rgb(${growthToColor(0).join(',')}),
+  995:       rgb(${growthToColor(0.3).join(',')}),
+  996:       rgb(${growthToColor(0.6).join(',')}))`,
+  997:     []
+  998:   );
+  999: 
+ 1000:   const top10Value = insights?.top_10_value ?? insights?.top_10_by_value ?? [];
+ 1001:   const bottom10Value = insights?.bottom_10_value ?? [];
+ 1002:   const top10Growth = insights?.top_10_growth ?? insights?.top_10_by_growth ?? [];
+ 1003:   const bottom10Growth = insights?.bottom_10_growth ?? [];
+ 1004: 
+ 1005:   const clusterSummary = insights?.cluster_summary ?? [];
+ 1006:   const maxClusterValue = Math.max(1, ...clusterSummary.map((cluster) => Number(cluster.avg_value) || 0));
+ 1007: 
+ 1008:   const scatterPoints = useMemo(
+ 1009:     () =>
+ 1010:       features
+ 1011:         .map((feature) => ({
+ 1012:           x: Number(feature.properties?.distance_km ?? feature.properties?.distanceToCenterKm),
+ 1013:           y: Number(feature.properties?.valuePerSqm)
+ 1014:         }))
+ 1015:         .filter((point) => Number.isFinite(point.x) && Number.isFinite(point.y)),
+ 1016:     [features]
+ 1017:   );
+ 1018: 
+ 1019:   const hoverTooltipPlacement = useMemo(
+ 1020:     () => getTooltipPosition(hoverTooltip.x, hoverTooltip.y),
+ 1021:     [hoverTooltip.x, hoverTooltip.y]
+ 1022:   );
+ 1023: 
+ 1024:   const hoverTooltipProperties = hoverTooltip.feature?.properties || null;
+ 1025:   const hoverTooltipWardName = String(
+ 1026:     hoverTooltipProperties?.wardName
+ 1027:       || hoverTooltipProperties?.KGISWardName
+ 1028:       || 'Unknown ward'
+ 1029:   );
+ 1030: 
+ 1031:   return (
+ 1032:     <div
+ 1033:       className="app-shell"
+ 1034:       ref={shellRef}
+ 1035:       onPointerMove={handleShellPointerMove}
+ 1036:       onPointerLeave={handleShellPointerLeave}
+ 1037:     >
+ 1038:       <DeckGL
+ 1039:         viewState={viewState}
+ 1040:         onViewStateChange={onViewStateChange}
+ 1041:         controller={{
+ 1042:           dragRotate: true,
+ 1043:           touchRotate: true,
+ 1044:           inertia: true
+ 1045:         }}
+ 1046:         effects={[lightingEffect]}
+ 1047:         layers={layers}
+ 1048:       >
+ 1049:         <MapLibreMap mapStyle={MAP_STYLE} reuseMaps dragRotate touchPitch />
+ 1050:       </DeckGL>
+ 1051: 
+ 1052:       {hoverTooltip.feature ? (
+ 1053:         <div
+ 1054:           className={`hover-tooltip ${hoverTooltip.visible ? 'is-visible' : ''}`}
+ 1055:           style={{
+ 1056:             left: `${hoverTooltipPlacement.left}px`,
+ 1057:             top: `${hoverTooltipPlacement.top}px`
+ 1058:           }}
+ 1059:           aria-hidden="true"
+ 1060:         >
+ 1061:           <div className="tooltip-title">{hoverTooltipWardName}</div>
+ 1062:           <div>valuePerSqm: <strong>{formatNumber(hoverTooltipProperties?.valuePerSqm)}</strong></div>
+ 1063:           <div>growth: <strong>{formatGrowth(hoverTooltipProperties?.growth)}</strong></div>
+ 1064:           <div>zscore: <strong>{formatNumber(hoverTooltipProperties?.zscore, 3)}</strong></div>
+ 1065:           <div>cluster_id: <strong>{hoverTooltipProperties?.cluster_id ?? '-'}</strong></div>
+ 1066:           <div>
+ 1067:             Significance: <strong>{significanceLabel(hoverTooltipProperties?.significance_class)}</strong>
+ 1068:           </div>
+ 1069:         </div>
+ 1070:       ) : null}
+ 1071: 
+ 1072:       <div className="panel panel-title">
+ 1073:         <h1>Foundations of Data Science project</h1>
+ 1074:         <p>Faculty : Dr. Poornima S</p>
+ 1075:       </div>
+ 1076: 
+ 1077:       <aside className="panel panel-right">
+ 1078:         <CollapsibleSection title="SPATIAL SIGNIFICANCE" defaultOpen>
+ 1079:           <div className="mode-toggle">
+ 1080:             <button
+ 1081:               type="button"
+ 1082:               className={displayMode === 'raw' ? 'active' : ''}
+ 1083:               onClick={() => setDisplayMode('raw')}
+ 1084:             >
+ 1085:               Raw Mode
+ 1086:             </button>
+ 1087:             <button
+ 1088:               type="button"
+ 1089:               className={displayMode === 'significance' ? 'active' : ''}
+ 1090:               onClick={() => setDisplayMode('significance')}
+ 1091:             >
+ 1092:               Significance Mode
+ 1093:             </button>
+ 1094:           </div>
+ 1095: 
+ 1096:           <div className="stat-row">
+ 1097:             <span>Hotspots (95%)</span>
+ 1098:             <strong>{insights?.total_hotspots ?? 0}</strong>
+ 1099:           </div>
+ 1100:           <div className="stat-row">
+ 1101:             <span>Coldspots (95%)</span>
+ 1102:             <strong>{insights?.total_coldspots ?? 0}</strong>
+ 1103:           </div>
+ 1104: 
+ 1105:           <div className="mode-legend">
+ 1106:             <span className="legend-chip hotspot">Hotspot</span>
+ 1107:             <span className="legend-chip coldspot">Coldspot</span>
+ 1108:             <span className="legend-chip neutral">Not Significant</span>
+ 1109:           </div>
+ 1110:         </CollapsibleSection>
+ 1111: 
+ 1112:         <CollapsibleSection title="TOP & BOTTOM WARDS" defaultOpen>
+ 1113:           <div className="rank-grid">
+ 1114:             <WardRankList
+ 1115:               title="Top 10 by Value"
+ 1116:               wards={top10Value}
+ 1117:               onWardSelect={onWardSelect}
+ 1118:               metricFormatter={(ward) => formatNumber(ward.value_per_sqm)}
+ 1119:             />
+ 1120:             <WardRankList
+ 1121:               title="Bottom 10 by Value"
+ 1122:               wards={bottom10Value}
+ 1123:               onWardSelect={onWardSelect}
+ 1124:               metricFormatter={(ward) => formatNumber(ward.value_per_sqm)}
+ 1125:             />
+ 1126:             <WardRankList
+ 1127:               title="Top 10 by Growth"
+ 1128:               wards={top10Growth}
+ 1129:               onWardSelect={onWardSelect}
+ 1130:               metricFormatter={(ward) => formatGrowth(ward.growth)}
+ 1131:             />
+ 1132:             <WardRankList
+ 1133:               title="Bottom 10 by Growth"
+ 1134:               wards={bottom10Growth}
+ 1135:               onWardSelect={onWardSelect}
+ 1136:               metricFormatter={(ward) => formatGrowth(ward.growth)}
+ 1137:             />
+ 1138:           </div>
+ 1139:         </CollapsibleSection>
+ 1140: 
+ 1141:         <CollapsibleSection title="DISTANCE DECAY MODEL" defaultOpen>
+ 1142:           <ScatterPlot points={scatterPoints} regression={insights?.regression} />
+ 1143:           <div className="regression-grid">
+ 1144:             <div>
+ 1145:               <span>Correlation</span>
+ 1146:               <strong>{formatNumber(insights?.regression?.correlation, 3)}</strong>
+ 1147:             </div>
+ 1148:             <div>
+ 1149:               <span>R²</span>
+ 1150:               <strong>{formatNumber(insights?.regression?.r2, 3)}</strong>
+ 1151:             </div>
+ 1152:             <div>
+ 1153:               <span>Slope</span>
+ 1154:               <strong>{formatNumber(insights?.regression?.slope, 2)}</strong>
+ 1155:             </div>
+ 1156:           </div>
+ 1157:           <p className="interpretation">{regressionInterpretation(insights?.regression)}</p>
+ 1158:         </CollapsibleSection>
+ 1159: 
+ 1160:         <CollapsibleSection title="CLUSTER TYPES" defaultOpen>
+ 1161:           <div className="cluster-filters">
+ 1162:             <button
+ 1163:               type="button"
+ 1164:               className={activeCluster === 'all' ? 'active' : ''}
+ 1165:               onClick={() => setActiveCluster('all')}
+ 1166:             >
+ 1167:               All Clusters
+ 1168:             </button>
+ 1169:             {clusterSummary.map((cluster) => (
+ 1170:               <button
+ 1171:                 type="button"
+ 1172:                 key={`cluster-filter-${cluster.cluster_id}`}
+ 1173:                 className={String(activeCluster) === String(cluster.cluster_id) ? 'active' : ''}
+ 1174:                 onClick={() => setActiveCluster(String(cluster.cluster_id))}
+ 1175:               >
+ 1176:                 {cluster.cluster_name}
+ 1177:               </button>
+ 1178:             ))}
+ 1179:           </div>
+ 1180: 
+ 1181:           <div className="cluster-bars">
+ 1182:             {clusterSummary.map((cluster) => {
+ 1183:               const width = ((Number(cluster.avg_value) || 0) / maxClusterValue) * 100;
+ 1184:               return (
+ 1185:                 <div className="cluster-bar-row" key={`cluster-summary-${cluster.cluster_id}`}>
+ 1186:                   <div className="cluster-bar-meta">
+ 1187:                     <span>{cluster.cluster_name}</span>
+ 1188:                     <span>{formatNumber(cluster.avg_value, 0)}</span>
+ 1189:                   </div>
+ 1190:                   <div className="bar-track">
+ 1191:                     <div className="bar-fill" style={{ width: `${width}%` }} />
+ 1192:                   </div>
+ 1193:                   <small>
+ 1194:                     {cluster.ward_count} wards | avg growth {formatGrowth(cluster.avg_growth)}
+ 1195:                   </small>
+ 1196:                 </div>
+ 1197:               );
+ 1198:             })}
+ 1199:           </div>
+ 1200:         </CollapsibleSection>
+ 1201: 
+ 1202:         <CollapsibleSection title="INEQUALITY ANALYSIS" defaultOpen>
+ 1203:           <div className="inequality-grid">
+ 1204:             <div>
+ 1205:               <span>Gini</span>
+ 1206:               <strong>{formatNumber(insights?.gini, 3)}</strong>
+ 1207:             </div>
+ 1208:             <div>
+ 1209:               <span>Top 10% Share</span>
+ 1210:               <strong>{formatGrowth(insights?.top_10_percent_share)}</strong>
+ 1211:             </div>
+ 1212:             <div>
+ 1213:               <span>Bottom 50% Share</span>
+ 1214:               <strong>{formatGrowth(insights?.bottom_50_percent_share)}</strong>
+ 1215:             </div>
+ 1216:           </div>
+ 1217: 
+ 1218:           <div className="share-bars">
+ 1219:             <div className="share-row-bar">
+ 1220:               <span>Top 10%</span>
+ 1221:               <div className="bar-track">
+ 1222:                 <div
+ 1223:                   className="bar-fill bar-fill-hot"
+ 1224:                   style={{ width: `${(Number(insights?.top_10_percent_share) || 0) * 100}%` }}
+ 1225:                 />
+ 1226:               </div>
+ 1227:             </div>
+ 1228:             <div className="share-row-bar">
+ 1229:               <span>Bottom 50%</span>
+ 1230:               <div className="bar-track">
+ 1231:                 <div
+ 1232:                   className="bar-fill bar-fill-cool"
+ 1233:                   style={{ width: `${(Number(insights?.bottom_50_percent_share) || 0) * 100}%` }}
+ 1234:                 />
+ 1235:               </div>
+ 1236:             </div>
+ 1237:           </div>
+ 1238:         </CollapsibleSection>
+ 1239:       </aside>
+ 1240: 
+ 1241:       {displayMode === 'raw' ? (
+ 1242:         <aside className="panel panel-legend">
+ 1243:           <h2>Growth Legend</h2>
+ 1244:           <div className="legend-ramp" style={{ background: legendGradient }} />
+ 1245:           <div className="legend-labels">
+ 1246:             <span>-60%</span>
+ 1247:             <span>-30%</span>
+ 1248:             <span>0%</span>
+ 1249:             <span>+30%</span>
+ 1250:             <span>+60%</span>
+ 1251:           </div>
+ 1252:         </aside>
+ 1253:       ) : null}
+ 1254: 
+ 1255:       {pinnedWard ? (
+ 1256:         <div className="panel panel-pinned">
+ 1257:           <div className="tooltip-title">{pinnedWard.ward_name}</div>
+ 1258:           <div>valuePerSqm: <strong>{formatNumber(pinnedWard.value_per_sqm)}</strong></div>
+ 1259:           <div>growth: <strong>{formatGrowth(pinnedWard.growth)}</strong></div>
+ 1260:           <div>zscore: <strong>{formatNumber(pinnedWard.zscore, 3)}</strong></div>
+ 1261:           <div>cluster: <strong>{pinnedWard.cluster_name || pinnedWard.cluster_id}</strong></div>
+ 1262:           <div>Significance: <strong>{significanceLabel(pinnedWard.significance_class)}</strong></div>
+ 1263:         </div>
+ 1264:       ) : null}
+ 1265: 
+ 1266:       {!geojson && !error ? <div className="panel panel-loading">Loading wards and insights...</div> : null}
+ 1267:       {error ? <div className="panel panel-error">{error}</div> : null}
+ 1268:     </div>
+ 1269:   );
+ 1270: }

@@ -104,3 +104,45 @@ export function spawnVenv(args, options = {}) {
     ...options
   });
 }
+
+export function ensurePortIsFree(port) {
+  if (!Number.isInteger(port) || port <= 0) {
+    return;
+  }
+
+  if (process.platform === 'win32') {
+    const result = spawnSync('cmd', ['/d', '/s', '/c', `netstat -ano -p tcp | findstr :${port}`], {
+      cwd: backendDir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore']
+    });
+
+    const output = result.stdout || '';
+    const processIds = new Set();
+    for (const rawLine of output.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || !line.includes('LISTENING')) {
+        continue;
+      }
+
+      const tokens = line.split(/\s+/);
+      const pid = tokens[tokens.length - 1];
+      if (/^\d+$/.test(pid)) {
+        processIds.add(pid);
+      }
+    }
+
+    for (const pid of processIds) {
+      spawnSync('taskkill', ['/PID', pid, '/T', '/F'], {
+        cwd: backendDir,
+        stdio: 'ignore'
+      });
+    }
+    return;
+  }
+
+  spawnSync('bash', ['-lc', `lsof -ti tcp:${port} | xargs -r kill -9`], {
+    cwd: backendDir,
+    stdio: 'ignore'
+  });
+}

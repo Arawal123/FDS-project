@@ -1,4 +1,4 @@
-﻿import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import DeckGL from '@deck.gl/react';
 import { GeoJsonLayer } from '@deck.gl/layers';
 import { AmbientLight, FlyToInterpolator, LightingEffect, PointLight } from '@deck.gl/core';
@@ -18,24 +18,19 @@ const INITIAL_VIEW_STATE = {
   maxZoom: 16
 };
 
+const HOVER_INTENT_DELAY_MS = 100;
+const HOVER_TOOLTIP_HIDE_MS = 140;
+const HOVER_GLOW_RAMP_MS = 180;
+const CINEMATIC_PRIMARY_MS = 1080;
+const CINEMATIC_SETTLE_MS = 680;
+const ELEVATION_PULSE_MS = 700;
+const LIGHT_DRIFT_INTERVAL_MS = 90;
+const NARROW_SCREEN_BREAKPOINT = 760;
+
 const ambientLight = new AmbientLight({
   color: [255, 255, 255],
   intensity: 0.85
 });
-
-const keyLight = new PointLight({
-  color: [255, 255, 255],
-  intensity: 1.2,
-  position: [77.65, 12.99, 8000]
-});
-
-const rimLight = new PointLight({
-  color: [214, 228, 255],
-  intensity: 0.9,
-  position: [77.5, 12.9, 5000]
-});
-
-const lightingEffect = new LightingEffect({ ambientLight, keyLight, rimLight });
 
 const material = {
   ambient: 0.32,
@@ -58,6 +53,82 @@ function interpolateColor(colorA, colorB, t) {
     interpolateChannel(colorA[1], colorB[1], t),
     interpolateChannel(colorA[2], colorB[2], t)
   ];
+}
+
+function cubicEaseOut(value) {
+  return 1 - (1 - value) ** 3;
+}
+
+function stripTransitionProps(state) {
+  const { transitionInterpolator, transitionDuration, transitionEasing, ...rest } = state || {};
+  return rest;
+}
+
+function usePrefersReducedMotion() {
+  const [prefersReducedMotion, setPrefersReducedMotion] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return undefined;
+    }
+
+    const mediaQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const syncPreference = () => setPrefersReducedMotion(Boolean(mediaQuery.matches));
+
+    syncPreference();
+
+    if (typeof mediaQuery.addEventListener === 'function') {
+      mediaQuery.addEventListener('change', syncPreference);
+      return () => mediaQuery.removeEventListener('change', syncPreference);
+    }
+
+    mediaQuery.addListener(syncPreference);
+    return () => mediaQuery.removeListener(syncPreference);
+  }, []);
+
+  return prefersReducedMotion;
+}
+
+function useIsNarrowScreen(breakpointPx) {
+  const [isNarrowScreen, setIsNarrowScreen] = useState(() => {
+    if (typeof window === 'undefined') {
+      return false;
+    }
+    return window.innerWidth <= breakpointPx;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') {
+      return undefined;
+    }
+
+    const handleResize = () => {
+      setIsNarrowScreen(window.innerWidth <= breakpointPx);
+    };
+
+    handleResize();
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, [breakpointPx]);
+
+  return isNarrowScreen;
+}
+
+function getTooltipPosition(x, y) {
+  const offset = 14;
+
+  if (typeof window === 'undefined') {
+    return { left: x + offset, top: y + offset };
+  }
+
+  const estimatedWidth = 250;
+  const estimatedHeight = 170;
+  const viewportPadding = 14;
+
+  return {
+    left: clamp(x + offset, viewportPadding, window.innerWidth - estimatedWidth - viewportPadding),
+    top: clamp(y + offset, viewportPadding, window.innerHeight - estimatedHeight - viewportPadding)
+  };
 }
 
 function growthToColor(growth) {
@@ -250,6 +321,19 @@ function ScatterPlot({ points, regression }) {
 }
 
 export default function App() {
+  const shellRef = useRef(null);
+  const hoverIntentTimeoutRef = useRef(null);
+  const hoverTooltipHideTimeoutRef = useRef(null);
+  const hoverPendingRef = useRef(null);
+  const hoverCandidateWardIdRef = useRef('');
+  const hoverGlowFrameRef = useRef(null);
+  const cinematicTimersRef = useRef([]);
+  const cinematicSequenceRef = useRef(0);
+  const cinematicActiveRef = useRef(false);
+  const elevationPulseFrameRef = useRef(null);
+  const parallaxFrameRef = useRef(null);
+  const parallaxPointerRef = useRef({ x: 0, y: 0 });
+
   const [geojson, setGeojson] = useState(null);
   const [insights, setInsights] = useState(null);
   const [error, setError] = useState('');
@@ -258,15 +342,31 @@ export default function App() {
   const [activeCluster, setActiveCluster] = useState('all');
   const [selectedWardId, setSelectedWardId] = useState('');
   const [pinnedWard, setPinnedWard] = useState(null);
+  const [hoveredWardId, setHoveredWardId] = useState('');
+  const [hoverGlow, setHoverGlow] = useState({ wardId: '', intensity: 0 });
+  const [hoverTooltip, setHoverTooltip] = useState({
+    feature: null,
+    x: 0,
+    y: 0,
+    visible: false
+  });
+  const [elevationPulse, setElevationPulse] = useState({ wardId: '', intensity: 0 });
+  const [lightDriftPhase, setLightDriftPhase] = useState(0);
+
+  const prefersReducedMotion = usePrefersReducedMotion();
+  const isNarrowScreen = useIsNarrowScreen(NARROW_SCREEN_BREAKPOINT);
+  const motionEnabled = !prefersReducedMotion;
+  const ambientEffectsEnabled = motionEnabled && !isNarrowScreen;
 
   useEffect(() => {
     let cancelled = false;
+    let retryHandle = null;
 
-    async function loadData() {
+    async function loadData(attempt = 0) {
       try {
         const [geojsonResponse, insightsResponse] = await Promise.all([
-          fetch('/api/geojson'),
-          fetch('/api/insights')
+          fetch('/api/geojson', { cache: 'no-store' }),
+          fetch('/api/insights', { cache: 'no-store' })
         ]);
 
         if (!geojsonResponse.ok) {
@@ -285,10 +385,14 @@ export default function App() {
         if (!cancelled) {
           setGeojson(geojsonPayload);
           setInsights(insightsPayload);
+          setError('');
         }
       } catch (caughtError) {
         if (!cancelled) {
-          setError(caughtError instanceof Error ? caughtError.message : 'Failed to load data.');
+          const message = caughtError instanceof Error ? caughtError.message : 'Failed to load data.';
+          const delayMs = Math.min(1000 * 2 ** attempt, 8000);
+          setError(`${message}. Retrying in ${Math.round(delayMs / 1000)}s...`);
+          retryHandle = setTimeout(() => loadData(attempt + 1), delayMs);
         }
       }
     }
@@ -297,8 +401,361 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      if (retryHandle) {
+        clearTimeout(retryHandle);
+      }
     };
   }, []);
+
+  useEffect(() => {
+    if (!ambientEffectsEnabled) {
+      setLightDriftPhase(0);
+      return undefined;
+    }
+
+    const intervalHandle = setInterval(() => {
+      setLightDriftPhase((previous) => previous + 0.08);
+    }, LIGHT_DRIFT_INTERVAL_MS);
+
+    return () => clearInterval(intervalHandle);
+  }, [ambientEffectsEnabled]);
+
+  const clearHoverIntentTimer = useCallback(() => {
+    if (hoverIntentTimeoutRef.current) {
+      clearTimeout(hoverIntentTimeoutRef.current);
+      hoverIntentTimeoutRef.current = null;
+    }
+  }, []);
+
+  const clearHoverTooltipHideTimer = useCallback(() => {
+    if (hoverTooltipHideTimeoutRef.current) {
+      clearTimeout(hoverTooltipHideTimeoutRef.current);
+      hoverTooltipHideTimeoutRef.current = null;
+    }
+  }, []);
+
+  const clearCinematicTimers = useCallback(() => {
+    for (const timerHandle of cinematicTimersRef.current) {
+      clearTimeout(timerHandle);
+    }
+    cinematicTimersRef.current = [];
+  }, []);
+
+  useEffect(() => () => {
+    clearHoverIntentTimer();
+    clearHoverTooltipHideTimer();
+    clearCinematicTimers();
+    if (hoverGlowFrameRef.current) {
+      cancelAnimationFrame(hoverGlowFrameRef.current);
+    }
+    if (elevationPulseFrameRef.current) {
+      cancelAnimationFrame(elevationPulseFrameRef.current);
+    }
+    if (parallaxFrameRef.current) {
+      cancelAnimationFrame(parallaxFrameRef.current);
+    }
+  }, [clearCinematicTimers, clearHoverIntentTimer, clearHoverTooltipHideTimer]);
+
+  const lightingEffect = useMemo(() => {
+    const phase = ambientEffectsEnabled ? lightDriftPhase : 0;
+    const driftX = Math.sin(phase) * 0.03;
+    const driftY = Math.cos(phase * 0.83) * 0.023;
+
+    const keyLight = new PointLight({
+      color: [255, 255, 255],
+      intensity: 1.2,
+      position: [77.65 + driftX, 12.99 + driftY, 8000]
+    });
+
+    const rimLight = new PointLight({
+      color: [214, 228, 255],
+      intensity: 0.9,
+      position: [77.5 - driftX * 0.74, 12.9 - driftY * 0.62, 5000]
+    });
+
+    return new LightingEffect({ ambientLight, keyLight, rimLight });
+  }, [ambientEffectsEnabled, lightDriftPhase]);
+
+  const animateHoverGlow = useCallback((wardId) => {
+    if (hoverGlowFrameRef.current) {
+      cancelAnimationFrame(hoverGlowFrameRef.current);
+      hoverGlowFrameRef.current = null;
+    }
+
+    if (!wardId) {
+      setHoverGlow({ wardId: '', intensity: 0 });
+      return;
+    }
+
+    if (!motionEnabled) {
+      setHoverGlow({ wardId, intensity: 1 });
+      return;
+    }
+
+    setHoverGlow({ wardId, intensity: 0 });
+    const startedAt = performance.now();
+
+    const frame = (timestamp) => {
+      const elapsed = timestamp - startedAt;
+      const progress = clamp(elapsed / HOVER_GLOW_RAMP_MS, 0, 1);
+      const intensity = cubicEaseOut(progress);
+
+      setHoverGlow({ wardId, intensity });
+
+      if (progress < 1) {
+        hoverGlowFrameRef.current = requestAnimationFrame(frame);
+      } else {
+        hoverGlowFrameRef.current = null;
+      }
+    };
+
+    hoverGlowFrameRef.current = requestAnimationFrame(frame);
+  }, [motionEnabled]);
+
+  const hideHoverTooltip = useCallback(() => {
+    clearHoverTooltipHideTimer();
+    setHoverTooltip((previous) => (
+      previous.feature ? { ...previous, visible: false } : previous
+    ));
+
+    hoverTooltipHideTimeoutRef.current = setTimeout(() => {
+      setHoverTooltip((previous) => ({
+        ...previous,
+        feature: null,
+        visible: false
+      }));
+      hoverTooltipHideTimeoutRef.current = null;
+    }, HOVER_TOOLTIP_HIDE_MS);
+  }, [clearHoverTooltipHideTimer]);
+
+  const showHoverTooltip = useCallback((feature, x, y) => {
+    clearHoverTooltipHideTimer();
+    setHoverTooltip({
+      feature,
+      x,
+      y,
+      visible: true
+    });
+  }, [clearHoverTooltipHideTimer]);
+
+  const cancelCinematicSequence = useCallback(() => {
+    cinematicSequenceRef.current += 1;
+    cinematicActiveRef.current = false;
+    clearCinematicTimers();
+  }, [clearCinematicTimers]);
+
+  const startCinematicFocus = useCallback((lon, lat) => {
+    if (!Number.isFinite(lon) || !Number.isFinite(lat)) {
+      return;
+    }
+
+    if (!motionEnabled) {
+      cancelCinematicSequence();
+      setViewState((previous) => ({
+        ...stripTransitionProps(previous),
+        longitude: lon,
+        latitude: lat,
+        zoom: Math.max(previous.zoom, 12.5),
+        pitch: 45,
+        bearing: 0
+      }));
+      return;
+    }
+
+    cancelCinematicSequence();
+    const sequenceId = cinematicSequenceRef.current;
+    cinematicActiveRef.current = true;
+
+    setViewState((previous) => {
+      const bearingDirection = lon >= previous.longitude ? 1 : -1;
+
+      return {
+        ...stripTransitionProps(previous),
+        longitude: lon,
+        latitude: lat,
+        zoom: Math.max(previous.zoom, 12.5),
+        pitch: 45,
+        bearing: bearingDirection * 8,
+        transitionInterpolator: new FlyToInterpolator({ speed: 1.5, curve: 1.3 }),
+        transitionDuration: CINEMATIC_PRIMARY_MS,
+        transitionEasing: cubicEaseOut
+      };
+    });
+
+    const settleTimeout = setTimeout(() => {
+      if (cinematicSequenceRef.current !== sequenceId) {
+        return;
+      }
+
+      setViewState((previous) => ({
+        ...stripTransitionProps(previous),
+        longitude: lon,
+        latitude: lat,
+        zoom: Math.max(previous.zoom, 12.5),
+        pitch: 45,
+        bearing: 0,
+        transitionInterpolator: new FlyToInterpolator({ speed: 1.2, curve: 1.1 }),
+        transitionDuration: CINEMATIC_SETTLE_MS,
+        transitionEasing: cubicEaseOut
+      }));
+    }, Math.round(CINEMATIC_PRIMARY_MS * 0.62));
+
+    const doneTimeout = setTimeout(() => {
+      if (cinematicSequenceRef.current !== sequenceId) {
+        return;
+      }
+
+      cinematicActiveRef.current = false;
+    }, Math.round(CINEMATIC_PRIMARY_MS * 0.62) + CINEMATIC_SETTLE_MS + 24);
+
+    cinematicTimersRef.current.push(settleTimeout, doneTimeout);
+  }, [cancelCinematicSequence, motionEnabled]);
+
+  const triggerElevationPulse = useCallback((wardId) => {
+    if (!wardId || !motionEnabled) {
+      setElevationPulse({ wardId: '', intensity: 0 });
+      return;
+    }
+
+    if (elevationPulseFrameRef.current) {
+      cancelAnimationFrame(elevationPulseFrameRef.current);
+      elevationPulseFrameRef.current = null;
+    }
+
+    const startedAt = performance.now();
+
+    const frame = (timestamp) => {
+      const elapsed = timestamp - startedAt;
+      const progress = clamp(elapsed / ELEVATION_PULSE_MS, 0, 1);
+      const pulse = Math.sin(Math.PI * progress) * 0.2;
+
+      setElevationPulse({ wardId, intensity: pulse });
+
+      if (progress < 1) {
+        elevationPulseFrameRef.current = requestAnimationFrame(frame);
+      } else {
+        elevationPulseFrameRef.current = null;
+        setElevationPulse({ wardId: '', intensity: 0 });
+      }
+    };
+
+    elevationPulseFrameRef.current = requestAnimationFrame(frame);
+  }, [motionEnabled]);
+
+  const resetParallax = useCallback(() => {
+    if (!shellRef.current) {
+      return;
+    }
+
+    shellRef.current.style.setProperty('--parallax-x', '0px');
+    shellRef.current.style.setProperty('--parallax-y', '0px');
+  }, []);
+
+  useEffect(() => {
+    if (!ambientEffectsEnabled) {
+      resetParallax();
+    }
+  }, [ambientEffectsEnabled, resetParallax]);
+
+  const handleShellPointerMove = useCallback((event) => {
+    if (!ambientEffectsEnabled || !shellRef.current) {
+      return;
+    }
+
+    parallaxPointerRef.current = {
+      x: event.clientX,
+      y: event.clientY
+    };
+
+    if (parallaxFrameRef.current) {
+      return;
+    }
+
+    parallaxFrameRef.current = requestAnimationFrame(() => {
+      parallaxFrameRef.current = null;
+
+      if (!shellRef.current) {
+        return;
+      }
+
+      const normalizedX = (parallaxPointerRef.current.x / window.innerWidth) - 0.5;
+      const normalizedY = (parallaxPointerRef.current.y / window.innerHeight) - 0.5;
+
+      shellRef.current.style.setProperty('--parallax-x', `${(normalizedX * 9).toFixed(2)}px`);
+      shellRef.current.style.setProperty('--parallax-y', `${(normalizedY * 7).toFixed(2)}px`);
+    });
+  }, [ambientEffectsEnabled]);
+
+  const handleShellPointerLeave = useCallback(() => {
+    if (parallaxFrameRef.current) {
+      cancelAnimationFrame(parallaxFrameRef.current);
+      parallaxFrameRef.current = null;
+    }
+    resetParallax();
+  }, [resetParallax]);
+
+  const handleLayerHover = useCallback((info) => {
+    const feature = info.object || null;
+
+    if (!feature) {
+      clearHoverIntentTimer();
+      hoverCandidateWardIdRef.current = '';
+      hoverPendingRef.current = null;
+      if (hoveredWardId) {
+        setHoveredWardId('');
+      }
+      setHoverGlow({ wardId: '', intensity: 0 });
+      hideHoverTooltip();
+      return;
+    }
+
+    const wardId = getWardId(feature);
+    if (!wardId) {
+      return;
+    }
+
+    const x = Number.isFinite(info.x) ? info.x : 0;
+    const y = Number.isFinite(info.y) ? info.y : 0;
+
+    if (hoveredWardId === wardId) {
+      showHoverTooltip(feature, x, y);
+      return;
+    }
+
+    if (hoveredWardId && hoveredWardId !== wardId) {
+      setHoveredWardId('');
+      setHoverGlow({ wardId: '', intensity: 0 });
+      hideHoverTooltip();
+    }
+
+    hoverPendingRef.current = { feature, wardId, x, y };
+
+    if (hoverCandidateWardIdRef.current === wardId && hoverIntentTimeoutRef.current) {
+      return;
+    }
+
+    clearHoverIntentTimer();
+    hoverCandidateWardIdRef.current = wardId;
+
+    hoverIntentTimeoutRef.current = setTimeout(() => {
+      const pendingHover = hoverPendingRef.current;
+      if (!pendingHover || pendingHover.wardId !== wardId) {
+        return;
+      }
+
+      setHoveredWardId(wardId);
+      animateHoverGlow(wardId);
+      showHoverTooltip(pendingHover.feature, pendingHover.x, pendingHover.y);
+      hoverIntentTimeoutRef.current = null;
+    }, motionEnabled ? HOVER_INTENT_DELAY_MS : 0);
+  }, [
+    animateHoverGlow,
+    clearHoverIntentTimer,
+    hideHoverTooltip,
+    hoveredWardId,
+    motionEnabled,
+    showHoverTooltip
+  ]);
 
   const features = geojson?.features ?? [];
 
@@ -369,6 +826,8 @@ export default function App() {
       distance_km: Number(properties.distance_km ?? properties.distanceToCenterKm) || 0
     });
 
+    triggerElevationPulse(wardId);
+
     if (!shouldFly) {
       return;
     }
@@ -377,17 +836,9 @@ export default function App() {
     const lat = Number(properties.centroid_lat);
 
     if (Number.isFinite(lon) && Number.isFinite(lat)) {
-      setViewState((previous) => ({
-        ...previous,
-        longitude: lon,
-        latitude: lat,
-        zoom: Math.max(previous.zoom, 12.5),
-        pitch: 45,
-        transitionInterpolator: new FlyToInterpolator({ speed: 1.5 }),
-        transitionDuration: 1000
-      }));
+      startCinematicFocus(lon, lat);
     }
-  }, []);
+  }, [startCinematicFocus, triggerElevationPulse]);
 
   const onWardSelect = useCallback((ward) => {
     setActiveCluster('all');
@@ -400,10 +851,11 @@ export default function App() {
 
     const lon = Number(ward.centroid_lon);
     const lat = Number(ward.centroid_lat);
+    const wardId = String(ward.ward_id ?? '');
 
-    setSelectedWardId(String(ward.ward_id ?? ''));
+    setSelectedWardId(wardId);
     setPinnedWard({
-      ward_id: String(ward.ward_id ?? ''),
+      ward_id: wardId,
       ward_name: ward.ward_name,
       value_per_sqm: Number(ward.value_per_sqm) || 0,
       growth: Number(ward.growth) || 0,
@@ -413,19 +865,12 @@ export default function App() {
       significance_class: ward.significance_class,
       distance_km: Number(ward.distance_km) || 0
     });
+    triggerElevationPulse(wardId);
 
     if (Number.isFinite(lon) && Number.isFinite(lat)) {
-      setViewState((previous) => ({
-        ...previous,
-        longitude: lon,
-        latitude: lat,
-        zoom: Math.max(previous.zoom, 12.5),
-        pitch: 45,
-        transitionInterpolator: new FlyToInterpolator({ speed: 1.5 }),
-        transitionDuration: 1000
-      }));
+      startCinematicFocus(lon, lat);
     }
-  }, [featuresByWardId, pinFromFeature]);
+  }, [featuresByWardId, pinFromFeature, startCinematicFocus, triggerElevationPulse]);
 
   const layers = useMemo(() => {
     if (!geojson) {
@@ -442,20 +887,55 @@ export default function App() {
       opacity: 0.8,
       lineWidthUnits: 'pixels',
       lineWidthMinPixels: 1,
-      getLineWidth: (feature) => modeLineWidth(feature.properties || {}, displayMode),
-      getLineColor: (feature) => modeLineColor(feature.properties || {}, displayMode),
+      getLineWidth: (feature) => {
+        const baseWidth = modeLineWidth(feature.properties || {}, displayMode);
+        const wardId = getWardId(feature);
+
+        if (wardId && wardId === hoverGlow.wardId) {
+          return baseWidth + hoverGlow.intensity * 1.8;
+        }
+
+        return baseWidth;
+      },
+      getLineColor: (feature) => {
+        const baseColor = modeLineColor(feature.properties || {}, displayMode);
+        const wardId = getWardId(feature);
+
+        if (wardId && wardId === hoverGlow.wardId) {
+          return [
+            interpolateChannel(baseColor[0], 255, 0.26 * hoverGlow.intensity),
+            interpolateChannel(baseColor[1], 240, 0.26 * hoverGlow.intensity),
+            interpolateChannel(baseColor[2], 194, 0.2 * hoverGlow.intensity),
+            Math.min(255, baseColor[3] + Math.round(46 * hoverGlow.intensity))
+          ];
+        }
+
+        return baseColor;
+      },
       getFillColor: (feature) => modeFillColor(feature.properties || {}, displayMode),
       getElevation: (feature) => {
         const valuePerSqm = Number(feature.properties?.valuePerSqm) || 0;
-        return Math.sqrt(Math.max(valuePerSqm, 0)) * 10;
+        const wardId = getWardId(feature);
+
+        let elevation = Math.sqrt(Math.max(valuePerSqm, 0)) * 10;
+
+        if (wardId && wardId === hoverGlow.wardId) {
+          elevation *= 1 + hoverGlow.intensity * 0.06;
+        }
+
+        if (wardId && wardId === elevationPulse.wardId) {
+          elevation *= 1 + elevationPulse.intensity;
+        }
+
+        return elevation;
       },
       material,
       pickable: true,
-      autoHighlight: true,
-      highlightColor: [255, 255, 255, 130],
+      autoHighlight: false,
+      onHover: handleLayerHover,
       onClick: (info) => {
         if (info.object) {
-          pinFromFeature(info.object, false);
+          pinFromFeature(info.object, true);
         }
       }
     });
@@ -478,35 +958,33 @@ export default function App() {
     });
 
     return [baseLayer, selectedOutlineLayer];
-  }, [displayMode, geojson, pinFromFeature, selectedFeatureCollection, visibleFeatureCollection]);
+  }, [
+    displayMode,
+    elevationPulse,
+    geojson,
+    handleLayerHover,
+    hoverGlow,
+    pinFromFeature,
+    selectedFeatureCollection,
+    visibleFeatureCollection
+  ]);
 
-  const tooltip = ({ object }) => {
-    if (!object) {
-      return null;
+  const onViewStateChange = useCallback(({ viewState: nextViewState, interactionState }) => {
+    const userInteracting = Boolean(
+      interactionState?.isDragging
+      || interactionState?.isPanning
+      || interactionState?.isRotating
+      || interactionState?.isZooming
+    );
+
+    if (userInteracting && cinematicActiveRef.current) {
+      cancelCinematicSequence();
+      setViewState(stripTransitionProps(nextViewState));
+      return;
     }
 
-    const properties = object.properties || {};
-    const wardName = String(properties.wardName || properties.KGISWardName || 'Unknown ward');
-
-    return {
-      html: [
-        `<div class="tooltip-title">${wardName}</div>`,
-        `<div>valuePerSqm: <strong>${formatNumber(properties.valuePerSqm)}</strong></div>`,
-        `<div>growth: <strong>${formatGrowth(properties.growth)}</strong></div>`,
-        `<div>zscore: <strong>${formatNumber(properties.zscore, 3)}</strong></div>`,
-        `<div>cluster_id: <strong>${properties.cluster_id ?? '-'}</strong></div>`,
-        `<div>Significance: <strong>${significanceLabel(properties.significance_class)}</strong></div>`
-      ].join(''),
-      style: {
-        backgroundColor: 'rgba(16, 21, 31, 0.94)',
-        color: '#e8edf2',
-        border: '1px solid rgba(255, 255, 255, 0.24)',
-        borderRadius: '10px',
-        padding: '10px 12px',
-        fontFamily: 'Space Grotesk, sans-serif'
-      }
-    };
-  };
+    setViewState(nextViewState);
+  }, [cancelCinematicSequence]);
 
   const legendGradient = useMemo(
     () =>
@@ -538,11 +1016,28 @@ export default function App() {
     [features]
   );
 
+  const hoverTooltipPlacement = useMemo(
+    () => getTooltipPosition(hoverTooltip.x, hoverTooltip.y),
+    [hoverTooltip.x, hoverTooltip.y]
+  );
+
+  const hoverTooltipProperties = hoverTooltip.feature?.properties || null;
+  const hoverTooltipWardName = String(
+    hoverTooltipProperties?.wardName
+      || hoverTooltipProperties?.KGISWardName
+      || 'Unknown ward'
+  );
+
   return (
-    <div className="app-shell">
+    <div
+      className="app-shell"
+      ref={shellRef}
+      onPointerMove={handleShellPointerMove}
+      onPointerLeave={handleShellPointerLeave}
+    >
       <DeckGL
         viewState={viewState}
-        onViewStateChange={({ viewState: nextViewState }) => setViewState(nextViewState)}
+        onViewStateChange={onViewStateChange}
         controller={{
           dragRotate: true,
           touchRotate: true,
@@ -550,14 +1045,33 @@ export default function App() {
         }}
         effects={[lightingEffect]}
         layers={layers}
-        getTooltip={tooltip}
       >
         <MapLibreMap mapStyle={MAP_STYLE} reuseMaps dragRotate touchPitch />
       </DeckGL>
 
+      {hoverTooltip.feature ? (
+        <div
+          className={`hover-tooltip ${hoverTooltip.visible ? 'is-visible' : ''}`}
+          style={{
+            left: `${hoverTooltipPlacement.left}px`,
+            top: `${hoverTooltipPlacement.top}px`
+          }}
+          aria-hidden="true"
+        >
+          <div className="tooltip-title">{hoverTooltipWardName}</div>
+          <div>valuePerSqm: <strong>{formatNumber(hoverTooltipProperties?.valuePerSqm)}</strong></div>
+          <div>growth: <strong>{formatGrowth(hoverTooltipProperties?.growth)}</strong></div>
+          <div>zscore: <strong>{formatNumber(hoverTooltipProperties?.zscore, 3)}</strong></div>
+          <div>cluster_id: <strong>{hoverTooltipProperties?.cluster_id ?? '-'}</strong></div>
+          <div>
+            Significance: <strong>{significanceLabel(hoverTooltipProperties?.significance_class)}</strong>
+          </div>
+        </div>
+      ) : null}
+
       <div className="panel panel-title">
-        <h1>Bengaluru Wards 3D Analytics</h1>
-        <p>Hold down shift to rotate</p>
+        <h1>Foundations of Data Science project</h1>
+        <p>Faculty : Dr. Poornima S</p>
       </div>
 
       <aside className="panel panel-right">
